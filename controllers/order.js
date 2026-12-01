@@ -335,7 +335,7 @@ export const createOrder = async (req, res) => {
         message: 'Please add a delivery address to your profile before placing an order.',
       });
     }
-    // ✅ NEW: a GPS pin is required to price delivery. Checked separately
+    // A GPS pin is required to price delivery. Checked separately
     // from address so the error message can point the customer at the
     // right fix (re-saving their pin, not retyping their address).
     if (user.location?.lat == null || user.location?.lng == null) {
@@ -344,13 +344,20 @@ export const createOrder = async (req, res) => {
       });
     }
 
-    // ✅ NEW: transport fee, priced by distance from Iwo Road.
-    const { distanceKm, fee: transportFee } = getTransportFeeFromIwoRoad(
+    // Transport fee. The util is ASYNC and needs the address (to detect the
+    // state), so it must be awaited and passed user.address. It may throw an
+    // error with status 400 (address has no state); the catch below honours it.
+    const { distanceKm, fee: transportFee } = await getTransportFeeFromIwoRoad(
       user.location.lat,
-      user.location.lng
+      user.location.lng,
+      user.address
     );
 
     const computedTotal = calculateOrderTotal(style, material) + transportFee;
+
+    if (!Number.isFinite(computedTotal)) {
+      return res.status(400).json({ message: 'Could not calculate the order total. Please check the style and material and try again.' });
+    }
 
     const order = await Order.create({
       user:                 req.user.id,
@@ -366,8 +373,8 @@ export const createOrder = async (req, res) => {
       orderGroupId:         null,
       delivery:             buildDeliverySnapshot(user, deliveryNotes),
       totalPrice:           computedTotal,
-      transportFee,                          // ✅ NEW
-      transportDistanceKm:  distanceKm,       // ✅ NEW
+      transportFee,
+      transportDistanceKm:  distanceKm,
       orderType:            'Online',
       paymentChannel:       paymentChannel || 'card',
       status:               'pendingPayment',
@@ -385,7 +392,8 @@ export const createOrder = async (req, res) => {
 
     res.status(201).json({ message: 'Order created successfully.', order });
   } catch (err) {
-    res.status(500).json({ message: err.message || 'Server error' });
+    const status = err.status || err.statusCode || 500;
+    res.status(status).json({ message: err.message || 'Server error' });
   }
 };
 
@@ -427,7 +435,6 @@ export const createOrderGroup = async (req, res) => {
         message: 'Please add a delivery address to your profile before placing an order.',
       });
     }
-    // ✅ NEW
     if (user.location?.lat == null || user.location?.lng == null) {
       return res.status(400).json({
         message: 'Please save your delivery location (GPS pin) on your profile before placing an order — it\'s how we calculate your delivery fee.',
@@ -438,22 +445,39 @@ export const createOrderGroup = async (req, res) => {
     const sharedDelivery   = buildDeliverySnapshot(user, deliveryNotes);
     const isMultiRecipient = items.length > 1;
 
-    // ✅ NEW: one combined transport fee for the whole group (single
-    // delivery, single address), split across items so each order's
-    // totalPrice — and therefore the sum Paystack is asked to verify —
-    // still adds up exactly. Any rounding remainder goes to the first item.
-    const { distanceKm, fee: transportFeeTotal } = getTransportFeeFromIwoRoad(
+    // One combined transport fee for the whole group (single delivery, single
+    // address), split across items so each order's totalPrice — and therefore
+    // the sum Paystack is asked to verify — still adds up exactly. Any
+    // rounding remainder goes to the first item.
+    //
+    // The util is ASYNC and needs the address; it may throw a 400 (address
+    // has no state), which the catch below passes through to the client.
+    // Do this BEFORE creating any orders so a failure never leaves a partial group.
+    const { distanceKm, fee: transportFeeTotal } = await getTransportFeeFromIwoRoad(
       user.location.lat,
-      user.location.lng
+      user.location.lng,
+      user.address
     );
     const perItemTransportFee = Math.floor(transportFeeTotal / items.length);
     const transportFeeRemainder = transportFeeTotal - (perItemTransportFee * items.length);
 
+    // Compute every total first, so a bad style/material price is rejected
+    // before any order document is written.
+    const itemTotals = items.map((it, i) => {
+      const itemTransportFee = perItemTransportFee + (i === 0 ? transportFeeRemainder : 0);
+      return {
+        itemTransportFee,
+        totalPrice: calculateOrderTotal(it.style, it.material) + itemTransportFee,
+      };
+    });
+    if (itemTotals.some(t => !Number.isFinite(t.totalPrice))) {
+      return res.status(400).json({ message: 'Could not calculate the order total. Please check the styles and materials and try again.' });
+    }
+
     const createdOrders = [];
     for (let i = 0; i < items.length; i++) {
       const { style, material, measurements, notes, recipientLabel, measurementRequested, requestedSize } = items[i];
-
-      const itemTransportFee = perItemTransportFee + (i === 0 ? transportFeeRemainder : 0);
+      const { itemTransportFee, totalPrice } = itemTotals[i];
 
       const order = await Order.create({
         user:                 req.user.id,
@@ -470,9 +494,9 @@ export const createOrderGroup = async (req, res) => {
         requestedSize:        requestedSize || null,
         orderGroupId,
         delivery:             sharedDelivery,
-        totalPrice:           calculateOrderTotal(style, material) + itemTransportFee,
-        transportFee:         itemTransportFee,   // ✅ NEW
-        transportDistanceKm:  distanceKm,          // ✅ NEW
+        totalPrice,
+        transportFee:         itemTransportFee,
+        transportDistanceKm:  distanceKm,
         orderType:            'Online',
         paymentChannel:       paymentChannel || 'card',
         status:               'pendingPayment',
@@ -502,7 +526,8 @@ export const createOrderGroup = async (req, res) => {
       groupTotal,
     });
   } catch (err) {
-    res.status(500).json({ message: err.message || 'Server error' });
+    const status = err.status || err.statusCode || 500;
+    res.status(status).json({ message: err.message || 'Server error' });
   }
 };
 
@@ -867,7 +892,7 @@ export const cancelOrder = async (req, res) => {
       return res.status(400).json({ message: 'Completed orders cannot be cancelled.' });
     }
 
-    // ✅ NEW: paid orders are locked — no customer-side cancellation.
+    // Paid orders are locked — no customer-side cancellation.
     if (order.paymentStatus === 'paid') {
       return res.status(400).json({
         message: 'This order has already been paid for and can no longer be cancelled. Please contact support if you need help.',
@@ -978,8 +1003,8 @@ const formatOrderForAdminFrontend = (order) => ({
   status:               order.status,
   paymentStatus:        order.paymentStatus,
   totalPrice:           order.totalPrice,
-  transportFee:         order.transportFee,          // ✅ NEW
-  transportDistanceKm:  order.transportDistanceKm,   // ✅ NEW
+  transportFee:         order.transportFee,
+  transportDistanceKm:  order.transportDistanceKm,
   date:                 order.createdAt.toISOString().split('T')[0],
   notes:                order.notes,
   delivery:             order.delivery,
