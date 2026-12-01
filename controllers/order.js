@@ -25,6 +25,15 @@ const MAX_DELIVERY_NOTES_LENGTH = 500;
 const MAX_RECIPIENT_LABEL_LENGTH = 80;
 const MAX_ITEMS_PER_GROUP = 10;
 
+// Paystack transaction statuses that mean "not finished yet" — the money may
+// still land (bank transfer / USSD), so these must NOT be treated as failures.
+const PAYSTACK_IN_FLIGHT_STATUSES = ['pending', 'ongoing', 'processing', 'queued'];
+// Statuses that mean the payment definitely did not go through.
+const PAYSTACK_FAILED_STATUSES = ['failed', 'reversed'];
+
+const PAYMENT_PENDING_MESSAGE =
+  'Your payment is still being processed. We will confirm it automatically once it goes through.';
+
 // ── Shared helpers ─────────────────────────────────────────────────────────────
 
 const buildDeliverySnapshot = (user, deliveryNotes) => ({
@@ -68,6 +77,228 @@ async function verifyPaystackTransaction(reference) {
     throw err;
   }
   return paystackRes.json();
+}
+
+const formatDeliveryLabel = (date) =>
+  date.toLocaleDateString('en-US', {
+    weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
+  });
+
+// Emails the admin about a payment that needs a human (e.g. money received
+// for an order that was cancelled in the meantime, or an amount mismatch).
+async function alertAdminPaymentIssue(subject, lines) {
+  console.error(`[payments] ${subject}`, lines.join(' | '));
+  try {
+    await sendEmail({
+      to:      ADMIN_EMAIL,
+      subject: `⚠️ ${subject}`,
+      html:    `<h2>${subject}</h2>${lines.map(l => `<p>${l}</p>`).join('')}`,
+    });
+  } catch (emailErr) {
+    // alert email failed; the issue has already been logged above
+  }
+}
+
+// ── Mark orders paid (atomic) ──────────────────────────────────────────────────
+// Used by the browser-triggered verify endpoints AND the Paystack webhook.
+// Each order is claimed with a conditional update, so if both paths run at
+// the same time only ONE of them wins and sends notifications/emails — the
+// other gets back an empty array. Returns the orders THIS call marked paid.
+// (Uses findOneAndUpdate, so any pre-save hooks on the Order model don't run.)
+async function claimPaidOrders(orders, reference) {
+  const deliveryDate     = addWorkingDays(new Date(), 7);
+  const isMultiRecipient = orders.length > 1;
+  const claimed          = [];
+
+  for (let i = 0; i < orders.length; i++) {
+    const order = orders[i];
+
+    const set = {
+      paymentStatus:         'paid',
+      paymentReference:      isMultiRecipient ? `${reference}-item${i + 1}` : reference,
+      groupPaymentReference: reference,
+      status:                'in-progress',
+      expectedDeliveryDate:  deliveryDate,
+    };
+    if (order.measurementRequest?.requested) {
+      set['measurementRequest.paid'] = true;
+    }
+
+    const updated = await Order.findOneAndUpdate(
+      { _id: order._id, paymentStatus: { $ne: 'paid' }, status: { $ne: 'cancelled' } },
+      { $set: set },
+      { new: true }
+    );
+    if (updated) claimed.push(updated);
+  }
+
+  return claimed;
+}
+
+// ── Notifications + emails + scheduling after a successful payment ────────────
+// Takes the orders returned by claimPaidOrders. Orders with an orderGroupId
+// get the combined group emails; legacy single orders get the single-order
+// emails (including the measurement-service notes).
+async function sendPaidSideEffects({ orders, reference, io }) {
+  const first         = orders[0];
+  const isGroup       = !!first.orderGroupId;
+  const isMulti       = orders.length > 1;
+  const groupTotal    = orders.reduce((sum, o) => sum + o.totalPrice, 0);
+  const deliveryLabel = formatDeliveryLabel(first.expectedDeliveryDate);
+  const feeOf         = (o) => o.transportFee || 0;
+
+  try {
+    await notifyUser(io, first.user.toString(), {
+      title:   'Payment Confirmed! 🎉',
+      message: isMulti
+        ? `Your order for ${orders.length} people is now in progress. Expected delivery: ${deliveryLabel}.`
+        : `Your order for "${first.style?.title}" is now in progress. Expected delivery: ${deliveryLabel}.`,
+      type:     'success',
+      category: 'order',
+    });
+  } catch (notifyErr) {
+    // in-app notification failed; payment itself is already confirmed
+  }
+
+  try {
+    const admins = await User.find({ isAdmin: true }, '_id');
+    if (admins.length > 0) {
+      await broadcastNotification(
+        io,
+        admins.map(a => a._id),
+        {
+          title:   '💳 New Paid Order',
+          message: isMulti
+            ? `${first.customerName} paid for ${orders.length} item(s). Delivery: ${deliveryLabel}.`
+            : `${first.customerName} paid for "${first.style?.title}". Delivery: ${deliveryLabel}.`,
+          type:     'success',
+          category: 'order',
+        }
+      );
+    }
+  } catch (notifyErr) {
+    // admin notification failed; payment itself is already confirmed
+  }
+
+  if (!isGroup) {
+    // ── Legacy single order ──────────────────────────────────────────────────
+    const order        = first;
+    const itemOnlyCost = order.totalPrice - feeOf(order);
+
+    try {
+      await sendEmail({
+        to:      order.customerEmail,
+        subject: 'Payment Successful! Your Order is Confirmed',
+        html: `
+          <h2>Payment Successful!</h2>
+          <p>Dear ${order.customerName},</p>
+          <p>Your payment for <strong>${order.style?.title}</strong> (Order ID: ${order._id})
+             of ₦${order.totalPrice.toLocaleString()} has been received.</p>
+          <p>Item cost: ₦${itemOnlyCost.toLocaleString()}<br>
+             Delivery fee: ₦${feeOf(order).toLocaleString()}</p>
+          ${order.measurementRequest?.requested
+            ? `<p>📏 You requested our measurement service. A tailor will contact you within 24 hours.</p>`
+            : ''}
+          <p>Expected delivery: <strong>${deliveryLabel}</strong>.</p>
+          <p>Transaction Reference: ${reference}</p>
+          <p>You can download your receipt from the Orders page in your account.</p>
+        `,
+      });
+    } catch (emailErr) {
+      // customer email failed; payment itself is already confirmed
+    }
+
+    try {
+      await sendEmail({
+        to:      ADMIN_EMAIL,
+        subject: `New Paid Order: ${order._id}`,
+        html: `
+          <h2>New Paid Order</h2>
+          <p>Order ID: ${order._id}</p>
+          <p>Customer: ${order.customerName} (${order.customerEmail})</p>
+          <p>Item: ${order.style?.title}</p>
+          <p>Total: ₦${order.totalPrice.toLocaleString()} (delivery fee: ₦${feeOf(order).toLocaleString()}${order.transportDistanceKm != null ? `, ~${order.transportDistanceKm.toFixed(1)}km from Iwo Road` : ''})</p>
+          <p>Payment Reference: ${reference}</p>
+          <p>Delivering to: ${order.delivery?.address || 'N/A'} (${order.delivery?.phone || 'N/A'})</p>
+          ${order.delivery?.notes ? `<p>Landmark/notes: ${order.delivery.notes}</p>` : ''}
+          ${order.delivery?.location?.lat != null
+            ? `<p><a href="https://www.google.com/maps?q=${order.delivery.location.lat},${order.delivery.location.lng}">Open delivery pin in Google Maps</a></p>`
+            : ''}
+          ${order.measurementRequested
+            ? `<p>👤 Customer used the body-build picker (${order.requestedSize || 'size not set'}) — no real measurement on file. Tailor to confirm before cutting.</p>`
+            : ''}
+          ${order.measurementRequest?.requested
+            ? `<p>⚠️ <strong>ACTION REQUIRED:</strong> Customer paid for measurement service. Please schedule a tailor visit.</p>`
+            : ''}
+        `,
+      });
+    } catch (emailErr) {
+      // admin email failed; payment itself is already confirmed
+    }
+  } else {
+    // ── Group order (one or many items) ──────────────────────────────────────
+    // Each item's prorated delivery share is stripped out of its display
+    // price, and the combined fee is shown once below the list instead.
+    const itemListHtml = orders.map(o => {
+      const buildNote    = o.measurementRequested ? ` (body build: ${o.requestedSize || 'n/a'})` : '';
+      const itemOnlyCost = o.totalPrice - feeOf(o);
+      return `<li>${o.style?.title}${o.recipientLabel ? ` — for ${o.recipientLabel}` : ''}${buildNote} (₦${itemOnlyCost.toLocaleString()})</li>`;
+    }).join('');
+
+    const combinedTransportFee = orders.reduce((sum, o) => sum + feeOf(o), 0);
+    const combinedDistanceKm   = first.transportDistanceKm ?? null;
+
+    try {
+      await sendEmail({
+        to:      first.customerEmail,
+        subject: 'Payment Successful! Your Order is Confirmed',
+        html: `
+          <h2>Payment Successful!</h2>
+          <p>Dear ${first.customerName},</p>
+          <p>Your payment of ₦${groupTotal.toLocaleString()} for the following item(s) has been received:</p>
+          <ul>${itemListHtml}</ul>
+          <p>Delivery fee: ₦${combinedTransportFee.toLocaleString()}</p>
+          <p>Expected delivery: <strong>${deliveryLabel}</strong>.</p>
+          <p>Transaction Reference: ${reference}</p>
+          <p>You can view all items from the Orders page in your account.</p>
+        `,
+      });
+    } catch (emailErr) {
+      // customer email failed; payment itself is already confirmed
+    }
+
+    try {
+      await sendEmail({
+        to:      ADMIN_EMAIL,
+        subject: `New Paid Order Group: ${first.orderGroupId}`,
+        html: `
+          <h2>New Paid Order (${orders.length} item${orders.length > 1 ? 's' : ''})</h2>
+          <p>Customer: ${first.customerName} (${first.customerEmail})</p>
+          <ul>${itemListHtml}</ul>
+          <p>Total: ₦${groupTotal.toLocaleString()}</p>
+          <p>Delivery fee: ₦${combinedTransportFee.toLocaleString()}${combinedDistanceKm != null ? ` (~${combinedDistanceKm.toFixed(1)}km from Iwo Road)` : ''}</p>
+          <p>Payment Reference: ${reference}</p>
+          <p>Delivering to: ${first.delivery?.address || 'N/A'} (${first.delivery?.phone || 'N/A'})</p>
+          ${first.delivery?.notes ? `<p>Landmark/notes: ${first.delivery.notes}</p>` : ''}
+          ${first.delivery?.location?.lat != null
+            ? `<p><a href="https://www.google.com/maps?q=${first.delivery.location.lat},${first.delivery.location.lng}">Open delivery pin in Google Maps</a></p>`
+            : ''}
+        `,
+      });
+    } catch (emailErr) {
+      // admin email failed; payment itself is already confirmed
+    }
+  }
+
+  for (const order of orders) {
+    if (order.orderType === 'Online') {
+      try {
+        await scheduleOrderNotifications(order);
+      } catch (schedErr) {
+        // scheduling failed for this item; payment itself is already confirmed
+      }
+    }
+  }
 }
 
 // ── POST /api/orders ──────────────────────────────────────────────────────────
@@ -324,9 +555,20 @@ export const verifyOrderPayment = async (req, res) => {
       return res.status(502).json({ message: 'Payment gateway timeout. Please contact support.' });
     }
 
-    if (!paystackData.status || paystackData.data?.status !== 'success') {
-      order.paymentStatus = 'failed';
-      await order.save();
+    const txnStatus = paystackData.data?.status;
+
+    if (!paystackData.status || txnStatus !== 'success') {
+      // Bank transfer / USSD payments can still be processing — that is NOT a
+      // failure, so leave the order alone and let the client check again.
+      if (PAYSTACK_IN_FLIGHT_STATUSES.includes(txnStatus)) {
+        return res.status(202).json({ pending: true, message: PAYMENT_PENDING_MESSAGE });
+      }
+      if (PAYSTACK_FAILED_STATUSES.includes(txnStatus)) {
+        await Order.updateOne(
+          { _id: order._id, paymentStatus: { $ne: 'paid' } },
+          { $set: { paymentStatus: 'failed' } }
+        );
+      }
       return res.status(400).json({
         message: 'Payment not successful. Please try again or contact support.',
       });
@@ -336,8 +578,10 @@ export const verifyOrderPayment = async (req, res) => {
     const expectedKobo   = Math.round(order.totalPrice * 100);
 
     if (amountPaidKobo !== expectedKobo) {
-      order.paymentStatus = 'failed';
-      await order.save();
+      await Order.updateOne(
+        { _id: order._id, paymentStatus: { $ne: 'paid' } },
+        { $set: { paymentStatus: 'failed' } }
+      );
       return res.status(400).json({
         message:
           `Payment amount mismatch. Expected ₦${order.totalPrice.toLocaleString()}, ` +
@@ -346,117 +590,21 @@ export const verifyOrderPayment = async (req, res) => {
       });
     }
 
-    order.paymentStatus         = 'paid';
-    order.paymentReference      = reference;
-    order.groupPaymentReference = reference;
-    order.status               = 'in-progress';
-    order.expectedDeliveryDate = addWorkingDays(new Date(), 7);
-
-    if (order.measurementRequest?.requested) {
-      order.measurementRequest.paid = true;
-    }
-
-    await order.save();
-
-    const io            = req.app.get('io');
-    const deliveryLabel = order.expectedDeliveryDate.toLocaleDateString('en-US', {
-      weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
-    });
-
-    try {
-      await notifyUser(io, req.user.id, {
-        title:    'Payment Confirmed! 🎉',
-        message:  `Your order for "${order.style?.title}" is now in progress. Expected delivery: ${deliveryLabel}.`,
-        type:     'success',
-        category: 'order',
-      });
-    } catch (notifyErr) {
-      // in-app notification failed; payment itself is already confirmed above
-    }
-
-    try {
-      const admins = await User.find({ isAdmin: true }, '_id');
-      if (admins.length > 0) {
-        await broadcastNotification(
-          io,
-          admins.map(a => a._id),
-          {
-            title:    '💳 New Paid Order',
-            message:  `${order.customerName} paid for "${order.style?.title}". Delivery: ${deliveryLabel}.`,
-            type:     'success',
-            category: 'order',
-          }
-        );
+    const claimed = await claimPaidOrders([order], reference);
+    if (claimed.length === 0) {
+      // The webhook (or a parallel request) got there first.
+      const fresh = await Order.findById(orderId);
+      if (fresh?.paymentStatus === 'paid') {
+        return res.status(409).json({ message: 'Order already paid.', order: fresh });
       }
-    } catch (notifyErr) {
-      // admin notification failed; payment itself is already confirmed above
+      return res.status(400).json({ message: 'This order can no longer be paid for. Please contact support.' });
     }
 
-    try {
-      // ✅ NEW: item cost split out from the delivery fee for clarity.
-      const itemOnlyCost = order.totalPrice - order.transportFee;
-
-      await sendEmail({
-        to:      order.customerEmail,
-        subject: 'Payment Successful! Your Order is Confirmed',
-        html: `
-          <h2>Payment Successful!</h2>
-          <p>Dear ${order.customerName},</p>
-          <p>Your payment for <strong>${order.style?.title}</strong> (Order ID: ${order._id})
-             of ₦${order.totalPrice.toLocaleString()} has been received.</p>
-          <p>Item cost: ₦${itemOnlyCost.toLocaleString()}<br>
-             Delivery fee: ₦${order.transportFee.toLocaleString()}</p>
-          ${order.measurementRequest?.requested
-            ? `<p>📏 You requested our measurement service. A tailor will contact you within 24 hours.</p>`
-            : ''}
-          <p>Expected delivery: <strong>${deliveryLabel}</strong>.</p>
-          <p>Transaction Reference: ${reference}</p>
-          <p>You can download your receipt from the Orders page in your account.</p>
-        `,
-      });
-    } catch (emailErr) {
-      // customer email failed; payment itself is already confirmed above
-    }
-
-    try {
-      await sendEmail({
-        to:      ADMIN_EMAIL,
-        subject: `New Paid Order: ${order._id}`,
-        html: `
-          <h2>New Paid Order</h2>
-          <p>Order ID: ${order._id}</p>
-          <p>Customer: ${order.customerName} (${order.customerEmail})</p>
-          <p>Item: ${order.style?.title}</p>
-          <p>Total: ₦${order.totalPrice.toLocaleString()} (delivery fee: ₦${order.transportFee.toLocaleString()}${order.transportDistanceKm != null ? `, ~${order.transportDistanceKm.toFixed(1)}km from Iwo Road` : ''})</p>
-          <p>Payment Reference: ${reference}</p>
-          <p>Delivering to: ${order.delivery?.address || 'N/A'} (${order.delivery?.phone || 'N/A'})</p>
-          ${order.delivery?.notes ? `<p>Landmark/notes: ${order.delivery.notes}</p>` : ''}
-          ${order.delivery?.location?.lat != null
-            ? `<p><a href="https://www.google.com/maps?q=${order.delivery.location.lat},${order.delivery.location.lng}">Open delivery pin in Google Maps</a></p>`
-            : ''}
-          ${order.measurementRequested
-            ? `<p>👤 Customer used the body-build picker (${order.requestedSize || 'size not set'}) — no real measurement on file. Tailor to confirm before cutting.</p>`
-            : ''}
-          ${order.measurementRequest?.requested
-            ? `<p>⚠️ <strong>ACTION REQUIRED:</strong> Customer paid for measurement service. Please schedule a tailor visit.</p>`
-            : ''}
-        `,
-      });
-    } catch (emailErr) {
-      // admin email failed; payment itself is already confirmed above
-    }
-
-    if (order.orderType === 'Online') {
-      try {
-        await scheduleOrderNotifications(order);
-      } catch (schedErr) {
-        // scheduling failed; payment itself is already confirmed above
-      }
-    }
+    await sendPaidSideEffects({ orders: claimed, reference, io: req.app.get('io') });
 
     res.status(200).json({
       message: 'Payment verified. Order is now in progress.',
-      order,
+      order:   claimed[0],
     });
 
   } catch (err) {
@@ -511,8 +659,19 @@ export const verifyGroupPayment = async (req, res) => {
       return res.status(502).json({ message: 'Payment gateway timeout. Please contact support.' });
     }
 
-    if (!paystackData.status || paystackData.data?.status !== 'success') {
-      await Order.updateMany({ orderGroupId: groupId }, { $set: { paymentStatus: 'failed' } });
+    const txnStatus = paystackData.data?.status;
+
+    if (!paystackData.status || txnStatus !== 'success') {
+      // Still processing (bank transfer / USSD) — not a failure.
+      if (PAYSTACK_IN_FLIGHT_STATUSES.includes(txnStatus)) {
+        return res.status(202).json({ pending: true, message: PAYMENT_PENDING_MESSAGE });
+      }
+      if (PAYSTACK_FAILED_STATUSES.includes(txnStatus)) {
+        await Order.updateMany(
+          { orderGroupId: groupId, paymentStatus: { $ne: 'paid' } },
+          { $set: { paymentStatus: 'failed' } }
+        );
+      }
       return res.status(400).json({
         message: 'Payment not successful. Please try again or contact support.',
       });
@@ -523,7 +682,10 @@ export const verifyGroupPayment = async (req, res) => {
     const expectedKobo   = Math.round(groupTotal * 100);
 
     if (amountPaidKobo !== expectedKobo) {
-      await Order.updateMany({ orderGroupId: groupId }, { $set: { paymentStatus: 'failed' } });
+      await Order.updateMany(
+        { orderGroupId: groupId, paymentStatus: { $ne: 'paid' } },
+        { $set: { paymentStatus: 'failed' } }
+      );
       return res.status(400).json({
         message:
           `Payment amount mismatch. Expected ₦${groupTotal.toLocaleString()}, ` +
@@ -532,126 +694,137 @@ export const verifyGroupPayment = async (req, res) => {
       });
     }
 
-    const deliveryDate  = addWorkingDays(new Date(), 7);
-    const deliveryLabel = deliveryDate.toLocaleDateString('en-US', {
-      weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
-    });
-
-    const isMultiRecipient = orders.length > 1;
-
-    for (let i = 0; i < orders.length; i++) {
-      const order = orders[i];
-      order.paymentStatus         = 'paid';
-      order.paymentReference      = isMultiRecipient ? `${reference}-item${i + 1}` : reference;
-      order.groupPaymentReference = reference;
-      order.status               = 'in-progress';
-      order.expectedDeliveryDate  = deliveryDate;
-      await order.save();
-    }
-
-    const io = req.app.get('io');
-
-    try {
-      await notifyUser(io, req.user.id, {
-        title:   'Payment Confirmed! 🎉',
-        message: isMultiRecipient
-          ? `Your order for ${orders.length} people is now in progress. Expected delivery: ${deliveryLabel}.`
-          : `Your order for "${orders[0].style?.title}" is now in progress. Expected delivery: ${deliveryLabel}.`,
-        type:     'success',
-        category: 'order',
-      });
-    } catch (notifyErr) {
-      // in-app notification failed; payment itself is already confirmed above
-    }
-
-    try {
-      const admins = await User.find({ isAdmin: true }, '_id');
-      if (admins.length > 0) {
-        await broadcastNotification(
-          io,
-          admins.map(a => a._id),
-          {
-            title:   '💳 New Paid Order',
-            message: `${orders[0].customerName} paid for ${orders.length} item(s). Delivery: ${deliveryLabel}.`,
-            type:     'success',
-            category: 'order',
-          }
-        );
+    const claimed = await claimPaidOrders(orders, reference);
+    if (claimed.length === 0) {
+      // The webhook (or a parallel request) got there first.
+      const fresh = await Order.find({ orderGroupId: groupId, user: req.user.id });
+      if (fresh.length > 0 && fresh.every(o => o.paymentStatus === 'paid')) {
+        return res.status(409).json({ message: 'This order has already been paid for.', orders: fresh });
       }
-    } catch (notifyErr) {
-      // admin notification failed; payment itself is already confirmed above
+      return res.status(400).json({ message: 'This order can no longer be paid for. Please contact support.' });
     }
 
-    // ✅ NEW: strip each item's prorated delivery share out of its display
-    // price, and show the combined fee once below the list instead.
-    const itemListHtml = orders.map(o => {
-      const buildNote    = o.measurementRequested ? ` (body build: ${o.requestedSize || 'n/a'})` : '';
-      const itemOnlyCost = o.totalPrice - o.transportFee;
-      return `<li>${o.style?.title}${o.recipientLabel ? ` — for ${o.recipientLabel}` : ''}${buildNote} (₦${itemOnlyCost.toLocaleString()})</li>`;
-    }).join('');
-
-    const combinedTransportFee = orders.reduce((sum, o) => sum + o.transportFee, 0);
-    const combinedDistanceKm   = orders[0]?.transportDistanceKm ?? null;
-
-    try {
-      await sendEmail({
-        to:      orders[0].customerEmail,
-        subject: 'Payment Successful! Your Order is Confirmed',
-        html: `
-          <h2>Payment Successful!</h2>
-          <p>Dear ${orders[0].customerName},</p>
-          <p>Your payment of ₦${groupTotal.toLocaleString()} for the following item(s) has been received:</p>
-          <ul>${itemListHtml}</ul>
-          <p>Delivery fee: ₦${combinedTransportFee.toLocaleString()}</p>
-          <p>Expected delivery: <strong>${deliveryLabel}</strong>.</p>
-          <p>Transaction Reference: ${reference}</p>
-          <p>You can view all items from the Orders page in your account.</p>
-        `,
-      });
-    } catch (emailErr) {
-      // customer email failed; payment itself is already confirmed above
-    }
-
-    try {
-      await sendEmail({
-        to:      ADMIN_EMAIL,
-        subject: `New Paid Order Group: ${groupId}`,
-        html: `
-          <h2>New Paid Order (${orders.length} item${orders.length > 1 ? 's' : ''})</h2>
-          <p>Customer: ${orders[0].customerName} (${orders[0].customerEmail})</p>
-          <ul>${itemListHtml}</ul>
-          <p>Total: ₦${groupTotal.toLocaleString()}</p>
-          <p>Delivery fee: ₦${combinedTransportFee.toLocaleString()}${combinedDistanceKm != null ? ` (~${combinedDistanceKm.toFixed(1)}km from Iwo Road)` : ''}</p>
-          <p>Payment Reference: ${reference}</p>
-          <p>Delivering to: ${orders[0].delivery?.address || 'N/A'} (${orders[0].delivery?.phone || 'N/A'})</p>
-          ${orders[0].delivery?.notes ? `<p>Landmark/notes: ${orders[0].delivery.notes}</p>` : ''}
-          ${orders[0].delivery?.location?.lat != null
-            ? `<p><a href="https://www.google.com/maps?q=${orders[0].delivery.location.lat},${orders[0].delivery.location.lng}">Open delivery pin in Google Maps</a></p>`
-            : ''}
-        `,
-      });
-    } catch (emailErr) {
-      // admin email failed; payment itself is already confirmed above
-    }
-
-    for (const order of orders) {
-      if (order.orderType === 'Online') {
-        try {
-          await scheduleOrderNotifications(order);
-        } catch (schedErr) {
-          // scheduling failed for this item; payment itself is already confirmed above
-        }
-      }
-    }
+    await sendPaidSideEffects({ orders: claimed, reference, io: req.app.get('io') });
 
     res.status(200).json({
       message: 'Payment verified. Order is now in progress.',
-      orders,
+      orders:  claimed,
       groupTotal,
     });
 
   } catch (err) {
     res.status(500).json({ message: err.message || 'Server error' });
+  }
+};
+
+// ── POST /api/webhooks/paystack ───────────────────────────────────────────────
+// Paystack calls this server-to-server when a charge succeeds, so an order
+// gets marked paid even if the customer never makes it back to the app (for
+// example when "Return to merchant" opens Chrome instead of the installed
+// PWA). Requirements:
+//   • Mount it BEFORE express.json() with express.raw({ type: 'application/json' })
+//     — the signature is computed over the raw body.
+//   • No auth middleware: the x-paystack-signature header is the auth.
+//   • Set the URL in Paystack Dashboard → Settings → API Keys & Webhooks.
+export const paystackWebhook = async (req, res) => {
+  try {
+    const signature = req.headers['x-paystack-signature'];
+    const rawBody   = req.body;
+
+    if (!signature || !Buffer.isBuffer(rawBody)) {
+      return res.sendStatus(400);
+    }
+
+    const expectedSig = crypto
+      .createHmac('sha512', process.env.PAYSTACK_SECRET_KEY)
+      .update(rawBody)
+      .digest('hex');
+
+    const sigBuf = Buffer.from(String(signature));
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return res.sendStatus(401);
+    }
+
+    const event = JSON.parse(rawBody.toString('utf8'));
+    if (event.event !== 'charge.success') {
+      return res.sendStatus(200);
+    }
+
+    const txn       = event.data || {};
+    const reference = txn.reference;
+    const meta      = txn.metadata || {};
+    const groupId   = typeof meta.group_id === 'string' && meta.group_id.length <= 100 ? meta.group_id : null;
+    const orderId   = !groupId && typeof meta.order_id === 'string' && /^[a-f0-9]{24}$/i.test(meta.order_id)
+      ? meta.order_id
+      : null;
+
+    if (!reference || !/^[a-zA-Z0-9_-]{5,100}$/.test(reference) || (!groupId && !orderId)) {
+      return res.sendStatus(200); // not one of ours / nothing to match
+    }
+
+    const orders = groupId
+      ? await Order.find({ orderGroupId: groupId })
+      : await Order.find({ _id: orderId });
+
+    if (orders.length === 0) {
+      console.warn(`[payments] Webhook for unknown order/group (reference ${reference}).`);
+      return res.sendStatus(200);
+    }
+
+    // Already confirmed (e.g. by the browser) — nothing to do.
+    if (orders.every(o => o.paymentStatus === 'paid')) {
+      return res.sendStatus(200);
+    }
+
+    // Money arrived for an order that was cancelled in the meantime.
+    if (orders.some(o => o.status === 'cancelled')) {
+      await alertAdminPaymentIssue('Payment received for a cancelled order', [
+        `Customer: ${orders[0].customerName} (${orders[0].customerEmail})`,
+        `Paystack reference: ${reference}`,
+        `Amount: ₦${(txn.amount / 100).toLocaleString()}`,
+        'The order was cancelled before the payment landed. A refund is likely needed.',
+      ]);
+      return res.sendStatus(200);
+    }
+
+    // The same payment reference must never be applied to two different orders.
+    const refUsedElsewhere = await Order.findOne({
+      _id: { $nin: orders.map(o => o._id) },
+      $or: [{ paymentReference: reference }, { groupPaymentReference: reference }],
+    });
+    if (refUsedElsewhere) {
+      console.warn(`[payments] Webhook reference ${reference} already used by another order.`);
+      return res.sendStatus(200);
+    }
+
+    const expectedTotal = orders.reduce((sum, o) => sum + o.totalPrice, 0);
+    const expectedKobo  = Math.round(expectedTotal * 100);
+
+    if (txn.currency !== 'NGN' || txn.amount !== expectedKobo) {
+      await alertAdminPaymentIssue('Payment amount mismatch (webhook)', [
+        `Customer: ${orders[0].customerName} (${orders[0].customerEmail})`,
+        `Paystack reference: ${reference}`,
+        `Expected: ₦${expectedTotal.toLocaleString()} — received: ${(txn.amount / 100).toLocaleString()} ${txn.currency}`,
+      ]);
+      return res.sendStatus(200);
+    }
+
+    const claimed = await claimPaidOrders(orders, reference);
+
+    // Tell Paystack we have it before doing the slower notification/email work.
+    res.sendStatus(200);
+
+    if (claimed.length > 0) {
+      try {
+        await sendPaidSideEffects({ orders: claimed, reference, io: req.app.get('io') });
+      } catch (sideEffectErr) {
+        console.error('[payments] Post-payment side effects failed:', sideEffectErr);
+      }
+    }
+  } catch (err) {
+    console.error('[payments] Paystack webhook error:', err);
+    if (!res.headersSent) res.sendStatus(500); // non-200 makes Paystack retry
   }
 };
 

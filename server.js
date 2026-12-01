@@ -6,7 +6,7 @@ import http       from 'http';
 import mongoose   from 'mongoose';
 import connectDB  from './config/db.js';
 import * as security from './middlewares/security.js';
-import { handlePaystackWebhook } from './controllers/paystackWebhookController.js';
+// import { handlePaystackWebhook } from './controllers/paystackWebhookController.js';
 import photoAnalysisRoutes from './routes/photoanalysisroute.js';
 import authRoutes         from './routes/authRoutes.js';
 import measurementRoutes  from './routes/measurement.js';
@@ -20,7 +20,7 @@ import { initSocket }     from './services/socket.js';
 import { initPush }       from './utils/pushNotify.js';
 import { setIo }          from './utils/notifyUsers.js';
 import { rescheduleAllNotifications } from './utils/notificationScheduler.js';
-
+import { paystackWebhook } from './controllers/order.js';
 dotenv.config();
 
 // ── Fail fast if critical env vars are missing ────────────────────────────────
@@ -54,15 +54,16 @@ app.use(cors({
 
 // ── D. Cookie parser ──────────────────────────────────────────────────────────
 app.use(cookieParser());
+app.post('/api/webhooks/paystack', express.raw({ type: 'application/json' }), paystackWebhook);
 
 // ── E. Webhook (MUST be before express.json parses the body) ─────────────────
-app.post(
-  '/api/webhooks/paystack',
-  express.raw({ type: 'application/json' }),
-  (req, res, next) => { req.rawBody = req.body; next(); },
-  security.verifyPaystackWebhook,
-  handlePaystackWebhook
-);
+// app.post(
+//   '/api/webhooks/paystack',
+//   express.raw({ type: 'application/json' }),
+//   (req, res, next) => { req.rawBody = req.body; next(); },
+//   security.verifyPaystackWebhook,
+//   handlePaystackWebhook
+// );
 
 // ── F. Body parsers ───────────────────────────────────────────────────────────
 app.use(express.json());
