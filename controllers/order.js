@@ -657,12 +657,10 @@ export const verifyGroupPayment = async (req, res) => {
 
 // ── PATCH /api/orders/:id/cancel ───────────────────────────────────────────────
 // Client-initiated cancellation. Distinct from admin's updateOrderStatus:
-// this one is scoped to the order's owner, requires a reason, and works
-// whether or not the order has been paid yet (paymentStatus is left as-is —
-// a paid order that's cancelled keeps paymentStatus:'paid' as a historical
-// record; refunding it is a separate, unimplemented flow). Scoped to a
-// single order document even inside a group — cancelling one person's item
-// doesn't touch the rest of the group.
+// this one is scoped to the order's owner, requires a reason, and ONLY works
+// while the order is still unpaid. Once an order has been paid for, the
+// customer can no longer cancel it (an admin can still change its status via
+// updateOrderStatus). Scoped to a single order document even inside a group.
 export const cancelOrder = async (req, res) => {
   const orderId = req.params.id;
 
@@ -694,6 +692,13 @@ export const cancelOrder = async (req, res) => {
 
     if (order.status === 'completed') {
       return res.status(400).json({ message: 'Completed orders cannot be cancelled.' });
+    }
+
+    // ✅ NEW: paid orders are locked — no customer-side cancellation.
+    if (order.paymentStatus === 'paid') {
+      return res.status(400).json({
+        message: 'This order has already been paid for and can no longer be cancelled. Please contact support if you need help.',
+      });
     }
 
     const finalReason = reason === 'Other' ? customReason.trim() : reason;
@@ -758,9 +763,11 @@ export const getOrderById = async (req, res) => {
 };
 
 // ── DELETE /api/orders/:id ────────────────────────────────────────────────────
+// Customers can only delete orders they haven't paid for — otherwise this
+// would be a backdoor around the "paid orders can't be cancelled" rule.
 export const deleteOrder = async (req, res) => {
   try {
-    const order = await Order.findOneAndDelete({
+    const order = await Order.findOne({
       _id:  req.params.id,
       user: req.user.id,
     });
@@ -768,6 +775,14 @@ export const deleteOrder = async (req, res) => {
     if (!order) {
       return res.status(404).json({ message: 'Order not found or you do not have access to it.' });
     }
+
+    if (order.paymentStatus === 'paid') {
+      return res.status(400).json({
+        message: 'This order has already been paid for and cannot be deleted. Please contact support if you need help.',
+      });
+    }
+
+    await order.deleteOne();
 
     cancelOrderNotifications(order._id.toString());
     res.status(200).json({ message: 'Order deleted successfully.' });
